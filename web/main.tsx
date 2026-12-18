@@ -41,6 +41,7 @@ import {
   open,
   download,
   key,
+  watchChanges,
   type T,
   type Data,
   type Row,
@@ -95,7 +96,11 @@ function App() {
   const [query, search] = useState(""),
     [filter, change] = useState(""),
     [menu, toggle] = useState(localStorage.getItem("sidebar") !== "off"),
-    [modal, form] = useState(""),
+    [dialog, setDialog] = useState<{
+      command: string;
+      subject?: Row;
+      route: string;
+    }>(),
     [project, scope] = useState(""),
     [from, date] = useState("");
   const [eventKind, kindFilter] = useState(""),
@@ -205,6 +210,16 @@ function App() {
           ? by(selected!.parent)
           : undefined;
   const d = by(selected?.delivery || "");
+  const submitting = useRef(false);
+  const [busy, setBusy] = useState(false);
+  function form(command: string, subject = selected) {
+    if (!submitting.current)
+      setDialog(command ? { command, subject, route } : undefined);
+  }
+  useEffect(() => {
+    setDialog((prev) => (prev?.route === route ? prev : undefined));
+  }, [route]);
+  const modal = dialog?.command || "";
   const related = rows.filter((r) => d && r.delivery === d.id && r.id !== d.id);
   const shown = list
     .filter(
@@ -232,24 +247,29 @@ function App() {
     routeTo(location.hash);
   };
   const pick = (target: string) => setRoute(page, target);
+  const retry = useRef<number | undefined>(undefined);
   const refresh = async () => {
+    clearTimeout(retry.current);
     const n = ++latest.current;
     try {
       const snap = await api<Snapshot>("snapshot");
       if (n === latest.current) set(snap);
     } catch (e) {
+      if (n !== latest.current) return;
       warn(String(e));
+      retry.current = window.setTimeout(refresh, 3000);
     }
   };
   useEffect(() => {
     refresh();
-    const s = new EventSource("/events");
-    s.onmessage = refresh;
+    const stop = watchChanges(refresh);
     const hash = () => routeTo(location.hash);
     const interval = setInterval(() => tick(Date.now()), 30000);
     window.addEventListener("hashchange", hash);
     return () => {
-      s.close();
+      stop();
+      latest.current++;
+      clearTimeout(retry.current);
       clearInterval(interval);
       window.removeEventListener("hashchange", hash);
     };
@@ -271,13 +291,18 @@ function App() {
     const existing =
       cmd === "config set"
         ? rows.find((v) => v.kind === "config")
-        : by(data.arg);
+        : /^(review |record |inbox (?!add)|capture (edit|convert)|metric record|.+ (bind|unbind)$)/.test(
+              cmd,
+            )
+          ? by(data.arg)
+          : undefined;
     try {
       const r = await api<Row>(cmd, {
         ...(existing ? { base: String(existing.version) } : {}),
         ...data,
       });
-      if (!page && !requested && id) setRoute(0, id);
+      if (!dialog && !page && !requested && id && location.hash === route)
+        setRoute(0, id);
       await refresh();
       const reversible =
         /^(review (resolve|reopen)|inbox (done|read-item|snooze|unsnooze|unread|reopen)|record .+|.+ unbind|config set)$/.test(
@@ -533,7 +558,7 @@ function App() {
           reason,
           base: String(r.version),
         });
-    } else if (r.stage === "maintain") form("stage close");
+    } else if (r.stage === "maintain") form("stage close", r);
     else save("stage advance", { ...scope, base: String(r.version) });
   }
   function overview(r: Row) {
@@ -736,16 +761,23 @@ function App() {
             ))}
           {r.meta.hash && (
             <button
-              onClick={async () =>
-                download(
-                  r.meta.filename,
-                  await (
-                    await fetch("/file/" + r.meta.hash, {
-                      headers: { "X-SDW": key },
-                    })
-                  ).blob(),
-                )
-              }
+              onClick={async () => {
+                try {
+                  const response = await fetch("/file/" + r.meta.hash, {
+                    headers: { "X-SDW": key },
+                  });
+                  if (!response.ok)
+                    throw Error(
+                      t("无法下载附件", "Attachment unavailable") +
+                        " (" +
+                        response.status +
+                        ")",
+                    );
+                  download(r.meta.filename, await response.blob());
+                } catch (e) {
+                  warn(String(e));
+                }
+              }}
             >
               <Download />
               {r.meta.filename}
@@ -889,6 +921,7 @@ function App() {
               <summary>{stage(stages[i])}</summary>
               <p>{v}</p>
               <textarea
+                key={config[stages[i]] ?? ""}
                 form="config"
                 aria-label={stages[i]}
                 name={stages[i]}
@@ -988,68 +1021,84 @@ function App() {
   };
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const data = Object.fromEntries(new FormData(e.currentTarget)) as Data;
-    if (
-      selected?.kind === "capture" &&
-      ["decision add", "knowledge add"].includes(cmd)
-    )
-      data.parent = selected.id;
-    if (
-      selected?.kind === "stream" &&
-      needsD &&
-      data.delivery === selected.delivery
-    )
-      data.stream = selected.id;
-    if (cmd === "capture edit") {
-      data.title = data.arg;
-      data.arg = id;
-    }
-    if (cmd === "decision add" && selected?.kind === "decision")
-      data.parent = id;
-    if (cmd === "metric record") {
-      data.arg = id;
-      if (selected?.status !== "open" && !data.reason?.trim()) {
-        warn(t("请填写更正原因", "Enter a reason for the correction"));
-        return;
+    if (submitting.current || !dialog || dialog.route !== location.hash) return;
+    submitting.current = true;
+    setBusy(true);
+    try {
+      const selected = dialog.subject;
+      const id = selected?.id || "";
+      const data = Object.fromEntries(new FormData(e.currentTarget)) as Data;
+      if (
+        selected &&
+        ["metric record", "capture edit", "stage close"].includes(cmd)
+      )
+        data.base = String(selected.version);
+      if (
+        selected?.kind === "capture" &&
+        ["decision add", "knowledge add"].includes(cmd)
+      )
+        data.parent = selected.id;
+      if (
+        selected?.kind === "stream" &&
+        needsD &&
+        data.delivery === selected.delivery
+      )
+        data.stream = selected.id;
+      if (cmd === "capture edit") {
+        data.title = data.arg;
+        data.arg = id;
       }
-    }
-    if (cmd === "stage close") {
-      data.base = String(selected!.version);
-      data.delivery = d!.id;
-      if (selected?.kind === "stream") data.stream = id;
-    }
-    if ("upload" in data) {
-      const file = data.upload as unknown as File;
-      delete data.upload;
-      if (file.size) {
-        data.filename = file.name;
-        data.upload = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result).split(",")[1]);
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        });
+      if (cmd === "decision add" && selected?.kind === "decision")
+        data.parent = id;
+      if (cmd === "metric record") {
+        data.arg = id;
+        if (selected?.status !== "open" && !data.reason?.trim()) {
+          warn(t("请填写更正原因", "Enter a reason for the correction"));
+          return;
+        }
       }
-    }
-    const r = await save(cmd, data).catch(() => null);
-    if (!r) return;
-    form("");
-    nav(
-      Math.max(
-        0,
-        pages.indexOf(
-          r.kind === "activity" ||
-            r.kind === "doc" ||
-            r.kind === "stream" ||
-            r.kind === "metric" ||
-            r.kind === "decision" ||
-            r.kind === "evidence"
-            ? "delivery"
-            : r.kind,
+      if (cmd === "stage close") {
+        data.delivery = selected!.delivery;
+        if (selected?.kind === "stream") data.stream = id;
+      }
+      if ("upload" in data) {
+        const file = data.upload as unknown as File;
+        delete data.upload;
+        if (file.size) {
+          data.filename = file.name;
+          data.upload = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result).split(",")[1]);
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+          });
+        }
+      }
+      const r = await save(cmd, data).catch(() => null);
+      if (!r || location.hash !== dialog.route) return;
+      setDialog(undefined);
+      nav(
+        Math.max(
+          0,
+          pages.indexOf(
+            r.kind === "activity" ||
+              r.kind === "doc" ||
+              r.kind === "stream" ||
+              r.kind === "metric" ||
+              r.kind === "decision" ||
+              r.kind === "evidence"
+              ? "delivery"
+              : r.kind,
+          ),
         ),
-      ),
-      r.id,
-    );
+        r.id,
+      );
+    } catch (error) {
+      warn(String(error));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
   }
   const choices: [string, () => void, string?][] = [
     [t("快速记录", "Capture"), () => form("capture")],
@@ -1079,7 +1128,10 @@ function App() {
         <button aria-label="Menu" onClick={() => toggle(!menu)}>
           <PanelLeft />
         </button>
-        <b className="logo"><img src="/sdw.svg" alt="" />sdw</b>
+        <b className="logo">
+          <img src="/sdw.svg" alt="" />
+          sdw
+        </b>
         <span className="sep">/</span>
         {labels[page]}
         {d && (
@@ -1468,9 +1520,14 @@ function App() {
           </section>
         </div>
       )}
-      {modal && (
+      {modal && dialog && (
         <div className="shade">
-          <form className="modal" onSubmit={submit}>
+          <form
+            className="modal"
+            inert={busy}
+            aria-busy={busy}
+            onSubmit={submit}
+          >
             <div className="bar">
               <h2>{title}</h2>
               <span className="grow" />
@@ -1484,7 +1541,10 @@ function App() {
                 name="arg"
                 required
                 defaultValue={
-                  name || (selected?.kind === "capture" ? selected.title : "")
+                  name ||
+                  (dialog.subject?.kind === "capture"
+                    ? dialog.subject.title
+                    : "")
                 }
                 placeholder={
                   cmd === "doc write"
@@ -1494,7 +1554,11 @@ function App() {
               />
             )}
             {needsD && (
-              <select name="delivery" required defaultValue={d?.id}>
+              <select
+                name="delivery"
+                required
+                defaultValue={dialog.subject?.delivery}
+              >
                 <option value="">{t("选择交付事项", "Select delivery")}</option>
                 {deliveries.map((x) => (
                   <option key={x.id} value={x.id}>
@@ -1585,7 +1649,9 @@ function App() {
               <textarea
                 name="body"
                 placeholder={t("正文 · 支持 Markdown", "Details · Markdown")}
-                defaultValue={selected?.kind === "capture" ? selected.body : ""}
+                defaultValue={
+                  dialog.subject?.kind === "capture" ? dialog.subject.body : ""
+                }
               />
             )}
             {cmd === "evidence add" && (
@@ -1628,7 +1694,9 @@ function App() {
                 />
               </label>
             )}
-            <button className="primary">{t("保存", "Save")}</button>
+            <button disabled={busy} className="primary">
+              {t("保存", "Save")}
+            </button>
           </form>
         </div>
       )}
@@ -1646,4 +1714,13 @@ function App() {
     </main>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  key ? (
+    <App />
+  ) : (
+    <p>
+      Open the private link printed by <code>sdw ui</code>. 请打开{" "}
+      <code>sdw ui</code> 显示的完整私密链接。
+    </p>
+  ),
+);

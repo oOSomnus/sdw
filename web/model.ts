@@ -14,9 +14,37 @@ export const open = (r: Row) =>
   ["open", "pending", "changes", "rejected"].includes(r.status);
 export const key = documentKey();
 function documentKey() {
-  return typeof document === "undefined"
-    ? ""
-    : document.querySelector("meta[name=sdw]")?.getAttribute("content") || "";
+  if (typeof document === "undefined") return "";
+  if (location.hash.startsWith("#key=")) {
+    sessionStorage.setItem("sdw-key", location.hash.slice(5));
+    history.replaceState(null, "", location.pathname);
+  }
+  return sessionStorage.getItem("sdw-key") || "";
+}
+export function watchChanges(refresh: () => void) {
+  const controller = new AbortController();
+  let retry: number | undefined;
+  async function listen() {
+    try {
+      const response = await fetch("/events", {
+        headers: { "X-SDW": key },
+        signal: controller.signal,
+      });
+      if (response.status === 403) return;
+      if (!response.ok || !response.body)
+        throw Error("Event stream unavailable");
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) refresh();
+    } catch {
+      // Reconnect after a temporary local service interruption.
+    }
+    if (!controller.signal.aborted) retry = window.setTimeout(listen, 2000);
+  }
+  void listen();
+  return () => {
+    controller.abort();
+    clearTimeout(retry);
+  };
 }
 export async function api<T>(cmd: string, data: Data = {}): Promise<T> {
   const res = await fetch("/api", {
@@ -37,8 +65,6 @@ export function download(name: string, blob: Blob) {
 export function locate(text: string, meta: Data) {
   const q = meta.quote;
   if (!q) return -1;
-  const pos = text.indexOf(q);
-  if (pos < 0 || text.indexOf(q, pos + 1) < 0) return pos;
   const full = (meta.before || "") + q + (meta.after || "");
   const match = text.indexOf(full);
   return match < 0 || text.indexOf(full, match + 1) >= 0

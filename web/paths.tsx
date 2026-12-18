@@ -1,5 +1,5 @@
 import { ask } from "./ui";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   ArrowUp,
   Folder,
@@ -25,17 +25,22 @@ export function PathField({
     [dir, show] = useState<Directory>(),
     [message, error] = useState(""),
     [filter, search] = useState("");
+  const latest = useRef(0);
   async function browse(path: string) {
+    const seq = ++latest.current;
     try {
       const result = await api<Directory>("browse", { path });
+      if (seq !== latest.current) return;
       show(result);
       error("");
       search("");
     } catch {
+      if (seq !== latest.current) return;
       error(t("无法访问目录，请检查路径。", "Cannot access this directory."));
     }
   }
   function select(value: string) {
+    latest.current++;
     choose(value);
     show(undefined);
     error("");
@@ -49,13 +54,13 @@ export function PathField({
           name="path"
           required={required}
           value={path}
-          onChange={(e) => choose(e.target.value)}
+          onChange={(e) => select(e.target.value)}
           placeholder={t("粘贴绝对路径，或点击浏览", "Absolute path or browse")}
         />
       </label>
       <button
         type="button"
-        onClick={() => (dir ? show(undefined) : browse(path || "~"))}
+        onClick={() => (dir ? select(path) : browse(path || "~"))}
       >
         <FolderOpen />
         {dir ? t("收起", "Hide") : t("浏览", "Browse")}
@@ -125,7 +130,9 @@ export function Bindings({
   save: Save;
   projects: Row[];
 }) {
-  const [editing, edit] = useState(false);
+  const [editing, edit] = useState<Row>();
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
   const paths = Array.from(
     new Set(
       [
@@ -142,7 +149,7 @@ export function Bindings({
       <div className="bar">
         <strong>{t("项目与文件", "Project & files")}</strong>
         <span className="grow" />
-        <button onClick={() => edit(!editing)}>
+        <button disabled={busy} onClick={() => edit(editing ? undefined : r)}>
           <Link2 />
           {editing ? t("取消", "Cancel") : t("绑定路径", "Bind path")}
         </button>
@@ -160,6 +167,7 @@ export function Bindings({
             {path === r.meta.root && r.meta.branch && <em>{r.meta.branch}</em>}
           </span>
           <button
+            disabled={busy}
             title={t("解除绑定", "Unbind")}
             onClick={async () => {
               if (
@@ -190,27 +198,35 @@ export function Bindings({
       )}
       {editing && (
         <form
+          inert={busy}
+          aria-busy={busy}
           onSubmit={async (e) => {
             e.preventDefault();
+            if (pending.current) return;
             const data = Object.fromEntries(
               new FormData(e.currentTarget),
             ) as Record<string, string>;
             try {
-              await save(r.kind + " bind", {
-                arg: r.id,
-                base: String(r.version),
+              pending.current = true;
+              setBusy(true);
+              await save(editing.kind + " bind", {
+                arg: editing.id,
+                base: String(editing.version),
                 ...data,
               });
-              edit(false);
+              edit(undefined);
             } catch {
-              /* displayed in workspace */
+              // The workspace displays the conflict and keeps this draft.
+            } finally {
+              pending.current = false;
+              setBusy(false);
             }
           }}
         >
           {r.kind === "delivery" && (
             <label>
               {t("关联项目", "Linked project")}
-              <select name="project" defaultValue={r.project}>
+              <select name="project" defaultValue={editing.project}>
                 <option value="">{t("未关联项目", "No project")}</option>
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -229,7 +245,9 @@ export function Bindings({
               )}
             </small>
           )}
-          <button className="primary">{t("保存绑定", "Save binding")}</button>
+          <button disabled={busy} className="primary">
+            {t("保存绑定", "Save binding")}
+          </button>
         </form>
       )}
     </section>

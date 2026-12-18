@@ -21,7 +21,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## 打开 SDW
 
-运行 `sdw ui`，打开终端显示的网址。端口被占用时可以运行 `sdw ui --port 0`。按 **Ctrl+C** 停止网页服务。
+运行 `sdw ui`，打开终端显示的完整私密链接。服务运行期间，持有链接的人可以进行审批，请勿将链接发给 Agent 或写入共享日志。重启后请使用新链接。端口被占用时可以运行 `sdw ui --port 0`。按 **Ctrl+C** 停止网页服务。
 
 在「设置」（Settings）中分别选择界面语言和文档语言。也可以在终端运行 `sdw config set --ui zh-CN --documents zh-CN`，将两者都设为中文。
 

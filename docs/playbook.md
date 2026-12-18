@@ -110,7 +110,7 @@ sdw next --stream W-002
 
 > **You**: For this standard delivery, I want to see the implementation plan before coding and the release plan before rollout.
 >
-> **Agent**: Select Build and Deploy under Settings → Workflow → Approval stages. I’ll submit each document and wait for your approval before acting.
+> **Agent**: Select Build and Deploy under Settings → Workflow → Approval stages, then click **Save**. I’ll submit each document and wait for your approval before acting.
 
 <details>
 <summary>Commands the agent runs</summary>

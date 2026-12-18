@@ -69,8 +69,10 @@ pub fn apply(s: &mut Store, a: &Args, human: bool, actor: &str) -> Result<Value>
         }
         "doc restore" => {
             ensure!(
-                r.kind == "doc" && s.find(&r.delivery)?.status != "closed",
-                "Open the delivery before restoring a document"
+                r.kind == "doc"
+                    && s.find(&r.delivery)?.status != "closed"
+                    && (r.stream.is_empty() || s.find(&r.stream)?.status != "closed"),
+                "Open the delivery and workstream before restoring a document"
             );
             let v = a.need("revision")?.parse::<u64>()?;
             ensure!(v < base, "Choose an earlier version");

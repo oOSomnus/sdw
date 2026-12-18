@@ -21,7 +21,7 @@ If a new terminal can’t find `sdw`, add the last line to `~/.bashrc` and reope
 
 ## Open SDW
 
-Run `sdw ui` and open the address it prints. If the port is busy, use `sdw ui --port 0`. Press **Ctrl+C** to stop the browser service.
+Run `sdw ui` and open the full private link it prints. Keep the link out of shared logs and agent chats. Anyone with it can act as the reviewer until the service stops. After restarting, use the new link. If the port is busy, use `sdw ui --port 0`. Press **Ctrl+C** to stop the browser service.
 
 In **Settings** (设置), choose your interface and document languages independently. To switch both to English from the terminal, run `sdw config set --ui en --documents en`.
 

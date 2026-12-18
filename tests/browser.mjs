@@ -41,9 +41,32 @@ try {
   });
   page.setDefaultTimeout(6500);
   page.on("pageerror", (e) => console.error(e));
+  const origin = new URL(url).origin;
+  const key = new URL(url).hash.slice(5);
+  assert.ok(key.length > 20);
+  assert.ok(!(await (await page.request.get(origin)).text()).includes(key));
+  assert.equal((await page.request.get(origin + "/events")).status(), 403);
+  for (const payload of [
+    { hash: "unknown" },
+    { upload: "YQ==", delivery: "D-999" },
+  ]) {
+    const response = await page.request.post(origin + "/api", {
+      headers: { "X-SDW": key },
+      data: {
+        cmd: "evidence add",
+        arg: "proof",
+        delivery: "D-001",
+        ...payload,
+      },
+    });
+    assert.equal(response.status(), 409);
+  }
   await page.goto(url);
+  assert.ok(!page.url().includes(key));
   await page.locator(".logo img").evaluate((img) => img.decode());
-  const icon = await page.request.get(await page.locator('link[rel="icon"]').evaluate(el => el.href));
+  const icon = await page.request.get(
+    await page.locator('link[rel="icon"]').evaluate((el) => el.href),
+  );
   assert.match(icon.headers()["content-type"], /^image\/svg\+xml/);
   await page.locator(".row").first().click();
   await page
@@ -60,7 +83,10 @@ try {
   await page.locator(".compose textarea").fill("请补充测量周期。");
   await page.getByText("发送", { exact: true }).click();
   await page.getByText("解决", { exact: true }).waitFor();
-  await page.screenshot({ animations: "disabled", path: "/tmp/sdw-review.png" });
+  await page.screenshot({
+    animations: "disabled",
+    path: "/tmp/sdw-review.png",
+  });
   const comment = run("review", "show", "C-001");
   assert.match(comment.meta.quote, /800ms/);
   const click = async (text) =>
@@ -171,7 +197,10 @@ try {
     .first()
     .click();
   await page.locator(".next").waitFor();
-  await page.screenshot({ animations: "disabled", path: "/tmp/sdw-overview.png" });
+  await page.screenshot({
+    animations: "disabled",
+    path: "/tmp/sdw-overview.png",
+  });
   await page.locator(".tree").getByText("intent.md", { exact: true }).click();
   await page.getByText("Edit", { exact: true }).click();
   await page.getByText("Rich text", { exact: true }).click();
@@ -210,12 +239,20 @@ try {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.getByLabel("Appearance", { exact: true }).click();
   assert.equal(
-    await page.locator(".theme-pop").evaluate(el => getComputedStyle(el).animationName),
+    await page
+      .locator(".theme-pop")
+      .evaluate((el) => getComputedStyle(el).animationName),
     "none",
   );
   await page.getByLabel("Appearance", { exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({ animations: "disabled", path: "/tmp/sdw-mobile.png" });
+  await page.getByLabel("Appearance", { exact: true }).click();
+  assert.equal(await page.locator(".theme-pop button:visible").count(), 3);
+  await page.getByLabel("Appearance", { exact: true }).click();
+  await page.screenshot({
+    animations: "disabled",
+    path: "/tmp/sdw-mobile.png",
+  });
   assert.equal(
     await page.evaluate(() => document.documentElement.scrollWidth),
     390,
@@ -224,7 +261,7 @@ try {
   assert.equal(run("review", "show", "R-002").status, "approved");
   assert.equal(
     (
-      await page.request.post(url + "/api", { data: { cmd: "snapshot" } })
+      await page.request.post(origin + "/api", { data: { cmd: "snapshot" } })
     ).status(),
     403,
   );

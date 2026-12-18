@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
-use tokio_stream::{StreamExt, wrappers::IntervalStream};
+use tokio_stream::{StreamExt, wrappers::WatchStream};
 #[derive(rust_embed::RustEmbed)]
 #[folder = "dist/"]
 struct Assets;
@@ -14,6 +14,7 @@ struct Assets;
 struct App {
     host: String,
     key: String,
+    changes: tokio::sync::watch::Receiver<i64>,
 }
 fn valid(app: &App, h: &HeaderMap) -> bool {
     h.get("host").is_some_and(|v| v == &app.host) && h.get("x-sdw").is_some_and(|v| v == &app.key)
@@ -36,16 +37,7 @@ async fn asset(State(app): State<App>, req: axum::extract::Request) -> Response 
     } else {
         "text/html"
     };
-    let bytes = if path == "index.html" {
-        String::from_utf8_lossy(&file.data)
-            .replace(
-                "<head>",
-                &format!("<head><meta name='sdw' content='{}'>", app.key),
-            )
-            .into_bytes()
-    } else {
-        file.data.into_owned()
-    };
+    let bytes = file.data.into_owned();
     (
         [
             ("content-type", mime),
@@ -62,13 +54,12 @@ async fn action(State(app): State<App>, headers: HeaderMap, Json(mut a): Json<Ar
         return StatusCode::FORBIDDEN.into_response();
     }
     let res = (|| -> Result<Value> {
-        let mut s = Store::open()?;
-        if let Some(data) = a.remove("upload") {
-            use base64::Engine;
-            let h = s.attach(&base64::engine::general_purpose::STANDARD.decode(data)?)?;
-            a.insert("hash".into(), h);
-        }
-        actions::run(&mut s, &a, true)
+        use base64::Engine;
+        let upload = a
+            .remove("upload")
+            .map(|data| base64::engine::general_purpose::STANDARD.decode(data))
+            .transpose()?;
+        actions::run(&mut Store::open()?, &a, true, upload.as_deref())
     })();
     match res {
         Ok(v) => Json(v).into_response(),
@@ -94,42 +85,50 @@ async fn attachment(
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
-async fn events() -> impl IntoResponse {
-    let mut last = 0;
+async fn events(State(app): State<App>, headers: HeaderMap) -> Response {
+    if !valid(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     Sse::new(
-        IntervalStream::new(tokio::time::interval(std::time::Duration::from_secs(2))).filter_map(
-            move |_| {
-                let n = Store::open()
-                    .ok()?
-                    .db
-                    .query_row("SELECT count(*) FROM history", [], |r| r.get::<_, i64>(0))
-                    .ok()?;
-                if n == last {
-                    return None;
-                }
-                last = n;
-                Some(Ok::<_, std::convert::Infallible>(
-                    Event::default().data(n.to_string()),
-                ))
-            },
-        ),
+        WatchStream::new(app.changes)
+            .map(|n| Ok::<_, std::convert::Infallible>(Event::default().data(n.to_string()))),
     )
+    .into_response()
+}
+fn history_count() -> Result<i64> {
+    Ok(Store::open()?
+        .db
+        .query_row("SELECT count(*) FROM history", [], |row| row.get(0))?)
 }
 pub async fn serve(port: u16) -> Result<()> {
-    Store::open()?;
+    let (updates, changes) = tokio::sync::watch::channel(history_count()?);
     let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let host = socket.local_addr()?.to_string();
-    println!("SDW http://{host}");
+    let key = uuid::Uuid::new_v4().to_string();
+    tokio::spawn(async move {
+        while !updates.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            match tokio::task::spawn_blocking(history_count).await {
+                Ok(Ok(n)) => {
+                    updates.send_if_modified(|last| {
+                        let changed = *last != n;
+                        *last = n;
+                        changed
+                    });
+                }
+                Ok(Err(e)) => eprintln!("Workspace watcher: {e}"),
+                Err(e) => eprintln!("Workspace watcher failed: {e}"),
+            }
+        }
+    });
+    println!("SDW http://{host}/#key={key}");
     let app = Router::new()
         .route("/api", post(action))
         .route("/file/{hash}", get(attachment))
         .route("/events", get(events))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(40 * 1024 * 1024))
-        .with_state(App {
-            host,
-            key: uuid::Uuid::new_v4().to_string(),
-        });
+        .with_state(App { host, key, changes });
     axum::serve(socket, app).await?;
     Ok(())
 }

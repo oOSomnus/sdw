@@ -52,9 +52,11 @@ pub struct Store {
 }
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
-    let temp = path.with_extension(uuid::Uuid::new_v4().to_string());
-    fs::write(&temp, data)?;
-    fs::rename(temp, path)?;
+    let temp = path.with_file_name(uuid::Uuid::new_v4().to_string());
+    if let Err(e) = fs::write(&temp, data).and_then(|_| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(e.into());
+    }
     Ok(())
 }
 fn validate_path(r: &Row) -> Result<()> {
@@ -67,6 +69,7 @@ fn validate_path(r: &Row) -> Result<()> {
     if r.kind == "doc" {
         ensure!(
             !r.title.is_empty()
+                && r.title.len() <= 252
                 && r.title
                     .chars()
                     .all(|c| c.is_alphanumeric() || c == '-' || c == '_'),
@@ -75,13 +78,13 @@ fn validate_path(r: &Row) -> Result<()> {
     }
     Ok(())
 }
-fn file(r: &Row) -> PathBuf {
+fn file(root: &Path, r: &Row) -> PathBuf {
     let base = if r.delivery.is_empty() {
         "knowledge".to_string()
     } else {
         format!("deliveries/{}", r.delivery)
     };
-    let mut dir = home().join(base).join(&r.stream);
+    let mut dir = root.join(base).join(&r.stream);
     if r.kind == "report" {
         dir = dir.join("reports");
     }
@@ -90,17 +93,26 @@ fn file(r: &Row) -> PathBuf {
         if r.kind == "doc" { &r.title } else { &r.id }
     ))
 }
+fn private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    Ok(())
+}
+fn revision(root: &Path, r: &Row) -> Result<()> {
+    atomic(
+        &root.join(format!("revisions/{}/{}.md", r.id, r.version)),
+        r.body.as_bytes(),
+    )
+}
 impl Store {
     pub fn open() -> Result<Self> {
         let dir = home();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if !dir.join("sdw.db").exists() && dir.file_name().is_some_and(|name| name == "sdw") {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            }
-        }
+        private_dir(&dir)?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -154,7 +166,17 @@ impl Store {
             .find(|r| r.id == id)
             .with_context(|| format!("Unknown ID: {id}"))
     }
-    pub fn save(&mut self, mut r: Row, actor: &str, event: &str) -> Result<Row> {
+    pub fn save(&mut self, r: Row, actor: &str, event: &str) -> Result<Row> {
+        self.save_batch(r, actor, event, vec![], None)
+    }
+    pub fn save_batch(
+        &mut self,
+        mut r: Row,
+        actor: &str,
+        event: &str,
+        mut changes: Vec<Row>,
+        upload: Option<&[u8]>,
+    ) -> Result<Row> {
         if r.id.is_empty() {
             let prefix = match r.kind.as_str() {
                 "delivery" => "D",
@@ -184,75 +206,117 @@ impl Store {
                 r.delivery = r.id.clone()
             }
         }
-        r.time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        r.actor = actor.into();
-        r.event = event.into();
-        r.version += 1;
-        let tx = self.db.transaction()?;
-        let data = serde_json::to_string(&r)?;
-        tx.execute(
-            "INSERT INTO history(id,version,data) VALUES(?,?,?)",
-            rusqlite::params![r.id, r.version, data],
-        )?;
-        tx.execute(
-            "INSERT INTO search(rowid,content) VALUES(?,?)",
-            (tx.last_insert_rowid(), &data),
-        )?;
-        tx.commit()?;
-        self.rows.retain(|v| v.id != r.id);
-        self.rows.push(r.clone());
-        if matches!(r.kind.as_str(), "doc" | "knowledge" | "report") {
-            self.mirror(&r)?;
+        let root = home();
+        let mirrored = matches!(r.kind.as_str(), "doc" | "knowledge" | "report");
+        if mirrored {
+            validate_path(&r)?;
+            if r.kind == "doc" {
+                ensure!(
+                    !self.rows.iter().any(|v| v.kind == "doc"
+                        && v.id != r.id
+                        && v.delivery == r.delivery
+                        && v.stream == r.stream
+                        && v.title.to_lowercase() == r.title.to_lowercase()),
+                    "Document name conflicts with another mirror"
+                );
+                if r.version == 0 {
+                    ensure!(
+                        !file(&root, &r).try_exists()?,
+                        "Document file already exists"
+                    );
+                }
+            }
         }
-        Ok(r)
-    }
-    fn mirror(&self, r: &Row) -> Result<()> {
-        validate_path(r)?;
-        let b = r.body.as_bytes();
-        atomic(
-            &home().join(format!("revisions/{}/{}.md", r.id, r.version)),
-            b,
-        )?;
-        atomic(&file(r), b)?;
-        self.db.execute(
-            "INSERT OR REPLACE INTO mirrors VALUES(?,?)",
-            (&r.id, hash(b)),
-        )?;
-        Ok(())
+        let tx = self.db.transaction()?;
+        changes.push(r);
+        let (last, prior) = changes.split_last_mut().unwrap();
+        for old in prior {
+            append(&tx, old, actor, "supersede")?;
+        }
+        append(&tx, last, actor, event)?;
+        if let Some(bytes) = upload {
+            let h = last.get("hash");
+            tx.execute("INSERT OR IGNORE INTO blobs VALUES(?,?)", (h, bytes))?;
+            atomic(&root.join("attachments").join(h), bytes)?;
+        }
+        if mirrored {
+            let path = file(&root, last);
+            if actor != "external" && path.try_exists()? {
+                let existing = fs::read_to_string(&path)
+                    .context("Repair the unreadable Markdown mirror before writing")?;
+                ensure!(
+                    self.rows
+                        .iter()
+                        .any(|old| old.id == last.id && old.body == existing),
+                    "Markdown changed during save. Read the latest revision and retry"
+                );
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO mirrors VALUES(?,?)",
+                (&last.id, hash(last.body.as_bytes())),
+            )?;
+            revision(&root, last)?;
+            if actor != "external" {
+                atomic(&path, last.body.as_bytes())?;
+            }
+        }
+        if let Err(error) = tx.commit() {
+            if upload.is_some() {
+                let h = last.get("hash");
+                let unused: bool = self.db.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM blobs WHERE hash=?)",
+                    [h],
+                    |r| r.get(0),
+                )?;
+                if unused {
+                    let _ = fs::remove_file(root.join("attachments").join(h));
+                }
+            }
+            return Err(error.into());
+        }
+        let out = last.clone();
+        self.rows.retain(|v| !changes.iter().any(|c| c.id == v.id));
+        self.rows.extend(changes);
+        Ok(out)
     }
     fn sync(&mut self) -> Result<()> {
-        for mut r in self
+        for r in self
             .rows
             .clone()
             .into_iter()
             .filter(|r| matches!(r.kind.as_str(), "doc" | "knowledge" | "report"))
         {
-            validate_path(&r)?;
-            let path = file(&r);
-            let previous: String = self.db.query_row(
-                "SELECT coalesce((SELECT digest FROM mirrors WHERE id=?),'')",
-                [&r.id],
-                |row| row.get(0),
-            )?;
-            let current = hash(r.body.as_bytes());
-            if !path.exists() || current != previous {
-                self.mirror(&r)?;
-                continue;
-            }
-            let body = fs::read_to_string(&path)?;
-            if body != r.body {
-                r.body = body;
-                self.save(r, "external", "import")?;
+            let id = r.id.clone();
+            if let Err(e) = self.sync_one(r) {
+                eprintln!("Cannot sync {id}: {e:#}");
             }
         }
         Ok(())
     }
-    pub fn attach(&self, bytes: &[u8]) -> Result<String> {
-        let h = hash(bytes);
-        self.db
-            .execute("INSERT OR IGNORE INTO blobs VALUES(?,?)", (&h, bytes))?;
-        atomic(&home().join("attachments").join(&h), bytes)?;
-        Ok(h)
+    fn sync_one(&mut self, mut r: Row) -> Result<()> {
+        validate_path(&r)?;
+        let path = file(&home(), &r);
+        let previous: String = self.db.query_row(
+            "SELECT coalesce((SELECT digest FROM mirrors WHERE id=?),'')",
+            [&r.id],
+            |row| row.get(0),
+        )?;
+        let current = hash(r.body.as_bytes());
+        if !path.try_exists()? || current != previous {
+            revision(&home(), &r)?;
+            atomic(&path, r.body.as_bytes())?;
+            self.db.execute(
+                "INSERT OR REPLACE INTO mirrors VALUES(?,?)",
+                (&r.id, current),
+            )?;
+            return Ok(());
+        }
+        let body = fs::read_to_string(&path)?;
+        if body != r.body {
+            r.body = body;
+            self.save(r, "external", "import")?;
+        }
+        Ok(())
     }
     pub fn backup(&self, path: &Path) -> Result<()> {
         ensure!(!path.exists(), "Destination exists");
@@ -273,41 +337,73 @@ pub fn restore(path: &Path) -> Result<()> {
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1,
         "Unsupported backup format"
     );
-    for result in db
-        .prepare("SELECT data FROM history")?
-        .query_map([], |r| r.get::<_, String>(0))?
-    {
-        let record: Row = serde_json::from_str(&result?)?;
-        validate_path(&record)?;
-    }
-    for result in db
-        .prepare("SELECT hash,data FROM blobs")?
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?
-    {
-        let (expected, data) = result?;
-        ensure!(hash(&data) == expected, "Attachment checksum mismatch");
-    }
     ensure!(
         !home().exists() || fs::read_dir(home())?.next().is_none(),
         "Restore requires an empty directory"
     );
-    fs::create_dir_all(home())?;
-    db.backup("main", home().join("sdw.db"), None)?;
-    let s = Store::open()?;
-    for r in s
-        .history()?
-        .iter()
-        .filter(|r| matches!(r.kind.as_str(), "doc" | "knowledge" | "report"))
-    {
-        s.mirror(r)?;
+    let dest = home();
+    let stage = dest.with_file_name(format!(".sdw-restore-{}", uuid::Uuid::new_v4()));
+    private_dir(&stage)?;
+    let result = (|| -> Result<()> {
+        db.backup("main", stage.join("sdw.db"), None)?;
+        let copy = Connection::open(stage.join("sdw.db"))?;
+        let mut history = copy.prepare(
+            "SELECT data, seq IN (SELECT max(seq) FROM history GROUP BY id)
+             FROM history ORDER BY seq",
+        )?;
+        let records =
+            history.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+        for item in records {
+            let (data, current) = item?;
+            let r: Row = serde_json::from_str(&data)?;
+            validate_path(&r)?;
+            if !matches!(r.kind.as_str(), "doc" | "knowledge" | "report") {
+                continue;
+            }
+            revision(&stage, &r)?;
+            if current {
+                let path = file(&stage, &r);
+                ensure!(!path.try_exists()?, "Conflicting document paths");
+                atomic(&path, r.body.as_bytes())?;
+                copy.execute(
+                    "INSERT OR REPLACE INTO mirrors VALUES(?,?)",
+                    (&r.id, hash(r.body.as_bytes())),
+                )?;
+            }
+        }
+        drop(history);
+        for item in copy
+            .prepare("SELECT hash,data FROM blobs")?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+        {
+            let (expected, bytes) = item?;
+            ensure!(hash(&bytes) == expected, "Attachment checksum mismatch");
+            atomic(&stage.join("attachments").join(expected), &bytes)?;
+        }
+        drop(copy);
+        fs::rename(&stage, &dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
     }
-    for item in
-        s.db.prepare("SELECT data FROM blobs")?
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-    {
-        s.attach(&item?)?;
-    }
+    result
+}
+fn append(tx: &Connection, r: &mut Row, actor: &str, event: &str) -> Result<()> {
+    r.time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    r.actor = actor.into();
+    r.event = event.into();
+    r.version += 1;
+    let data = serde_json::to_string(r)?;
+    tx.execute(
+        "INSERT INTO history(id,version,data) VALUES(?,?,?)",
+        rusqlite::params![r.id, r.version, data],
+    )?;
+    tx.execute(
+        "INSERT INTO search(rowid,content) VALUES(?,?)",
+        (tx.last_insert_rowid(), &data),
+    )?;
     Ok(())
 }

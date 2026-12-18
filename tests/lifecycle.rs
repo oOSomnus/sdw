@@ -21,7 +21,18 @@ impl Test {
             "{args:?} {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice(&out.stdout).unwrap_or_default()
+        if matches!(args[0], "backup" | "restore") {
+            assert!(out.stdout.is_empty());
+            return Value::Null;
+        }
+        let value: Value = serde_json::from_slice(&out.stdout).expect("SDW must return valid JSON");
+        if args[0] == "snapshot" {
+            for key in ["rows", "events", "guide"] {
+                assert!(value[key].is_array());
+            }
+            assert!(value["actions"].is_object());
+        }
+        value
     }
     fn fails(&self, args: &[&str]) {
         assert!(
@@ -147,7 +158,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 #[test]
 fn worktrees() {
     let s = Test::new();
-    let root = s.0.join("repo");
+    let root = s.0.join("repo ");
     fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "-b", "main"]);
     git(
@@ -215,6 +226,23 @@ fn worktrees() {
             .to_string()
             .contains("Waiting for W-001")
     );
+    assert_eq!(
+        at(&root, &["project", "show", "P-001"])["meta"]["root"],
+        root.to_str().unwrap()
+    );
+    for w in ["W-001", "W-002"] {
+        s.run(&["doc", "write", "notes", "--stream", w, "--body", w]);
+    }
+    for group in ["doc", "activity"] {
+        let records = s.run(&[group, "list", "--stream", "W-001"]);
+        let items = records.as_array().unwrap();
+        assert!(items.iter().any(|r| r["stream"] == "W-001"));
+        assert!(
+            items
+                .iter()
+                .all(|r| r["stream"] == "W-001" || r["id"] == "W-001")
+        );
+    }
     for dir in [&root, &other] {
         assert_eq!(git(dir, &["status", "--porcelain"]), "");
     }
@@ -251,4 +279,107 @@ fn recovery_is_versioned() {
     assert_eq!(v["version"], 3);
     s.fails(&["undo", "A-001", "--base", "3"]);
     assert_eq!(s.run(&["doc", "history", "intent"])[1]["body"], "two");
+}
+
+#[test]
+fn review_replacement_is_atomic() {
+    let s = Test::new();
+    s.run(&["start", "Review"]);
+    s.fails(&["stage", "skip", "--reason", "no review yet"]);
+    s.run(&["doc", "write", "intent", "--body", "A"]);
+    s.run(&["review", "request", "A-001", "--base", "1"]);
+    s.run(&["doc", "write", "intent", "--base", "1", "--body", "B"]);
+    let guide = s.run(&["next"]).to_string();
+    assert!(guide.contains("sdw review request A-001 --base 2"));
+    assert!(!guide.contains("Resolve review R-001"));
+    s.fails(&[
+        "review",
+        "request",
+        "A-001",
+        "--base",
+        "2",
+        "--project",
+        "P-999",
+    ]);
+    assert_eq!(s.run(&["review", "show", "R-001"])["status"], "pending");
+    s.run(&["review", "request", "A-001", "--base", "2"]);
+    assert_eq!(s.run(&["review", "show", "R-001"])["status"], "superseded");
+}
+
+#[test]
+fn mirror_and_attachment_failures_are_isolated() {
+    let s = Test::new();
+    s.run(&["start", "Mirror"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&s.0).unwrap().permissions().mode() & 0o077, 0);
+    }
+    s.run(&["doc", "write", "Plan", "--body", "original"]);
+    s.fails(&["doc", "write", "plan", "--body", "collision"]);
+    s.fails(&["doc", "write", &"a".repeat(253), "--body", "long"]);
+    assert_eq!(s.run(&["doc", "list"]).as_array().unwrap().len(), 1);
+    let path = s.0.join("deliveries/D-001/Plan.md");
+    fs::write(&path, [255]).unwrap();
+    assert_eq!(s.run(&["doc", "read", "Plan"])["body"], "original");
+    s.fails(&["doc", "write", "Plan", "--body", "overwrite", "--base", "1"]);
+    assert_eq!(fs::read(&path).unwrap(), [255]);
+    fs::write(&path, "fixed").unwrap();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(s.run(&["doc", "read", "Plan"])["version"], 2);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    s.fails(&[
+        "evidence",
+        "add",
+        "Proof",
+        "--delivery",
+        "D-999",
+        "--file",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!s.0.join("attachments").exists());
+    let db = rusqlite::Connection::open(s.0.join("sdw.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn failed_restore_can_retry_without_importing_history() {
+    let original = Test::new();
+    original.run(&["start", "Restore"]);
+    original.run(&["doc", "write", "intent", "--body", "older"]);
+    original.run(&["doc", "write", "intent", "--body", "newer", "--base", "1"]);
+    let backup = original.0.join("good.db");
+    original.run(&["backup", backup.to_str().unwrap()]);
+    let broken = original.0.join("broken.db");
+    fs::copy(&backup, &broken).unwrap();
+    rusqlite::Connection::open(&broken)
+        .unwrap()
+        .execute("INSERT INTO blobs VALUES('invalid',x'01')", [])
+        .unwrap();
+    let dest = Test::new();
+    fs::create_dir(&dest.0).unwrap();
+    dest.fails(&["restore", broken.to_str().unwrap()]);
+    assert!(fs::read_dir(&dest.0).unwrap().next().is_none());
+    dest.run(&["restore", backup.to_str().unwrap()]);
+    assert_eq!(
+        fs::read_to_string(dest.0.join("deliveries/D-001/intent.md")).unwrap(),
+        "newer"
+    );
+    assert_eq!(
+        fs::read_to_string(dest.0.join("revisions/A-001/1.md")).unwrap(),
+        "older"
+    );
+    assert_eq!(dest.run(&["snapshot"]), original.run(&["snapshot"]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&dest.0).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
 }

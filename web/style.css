@@ -1201,7 +1201,7 @@ mark {
     padding: 7px;
     flex-shrink: 0;
   }
-  header button:not([aria-label], .primary, .search) {
+  header button:not([aria-label], [aria-pressed], .primary, .search) {
     display: none;
   }
   nav {

@@ -139,6 +139,7 @@ export function Editor({
     [value, setValue] = useState(
       () => sessionStorage.getItem(draft) ?? initial,
     );
+  const [saving, setSaving] = useState(false);
   const editor = useEditor({
     extensions: [
       StarterKit,
@@ -156,7 +157,7 @@ export function Editor({
       {sessionStorage.getItem(draft) && (
         <small>{t("草稿仅保存在此标签页", "Draft kept in this tab")}</small>
       )}
-      <div className="bar">
+      <div className="bar" inert={saving}>
         <button
           onClick={() => {
             if (source)
@@ -206,11 +207,20 @@ export function Editor({
         </button>
         <button
           className="primary"
-          onClick={() =>
-            onSave(source ? value : editor?.getMarkdown() || "").then(() =>
-              sessionStorage.removeItem(draft),
-            )
-          }
+          disabled={saving}
+          onClick={async () => {
+            if (saving) return;
+            const body = source ? value : editor?.getMarkdown() || "";
+            setSaving(true);
+            editor?.setEditable(false, false);
+            try {
+              await onSave(body);
+              sessionStorage.removeItem(draft);
+            } catch {
+              editor?.setEditable(true, false);
+              setSaving(false);
+            }
+          }}
         >
           {t("保存", "Save")}
         </button>
@@ -218,6 +228,7 @@ export function Editor({
       {source ? (
         <textarea
           autoFocus
+          disabled={saving}
           className="source"
           value={value}
           onChange={(e) => {
@@ -273,6 +284,7 @@ export function Document({
     [note, setNote] = useState(""),
     [selection, setSelection] = useState<Data>({}),
     [thread, setThread] = useState(""),
+    [sending, setSending] = useState(false),
     [panel, setPanel] = useState(true);
   const ref = useRef<HTMLDivElement>(null);
   const current = history.find((r) => r.version === version) || doc;
@@ -286,7 +298,7 @@ export function Document({
       arg: doc.id,
       base: String(current.version),
       body,
-      ...selection,
+      ...(cmd === "comment" ? selection : {}),
     });
   const clear = () => {
     position(undefined);
@@ -295,6 +307,7 @@ export function Document({
     setSelection({});
   };
   function select() {
+    if (sending) return;
     const s = window.getSelection();
     if (
       !s?.toString() ||
@@ -315,6 +328,7 @@ export function Document({
       left: Math.min(innerWidth - 140, rect.left),
     });
     setSelection({
+      base: String(current.version),
       quote,
       before: txt.slice(Math.max(0, pos - 28), pos),
       after: txt.slice(pos + quote.length, pos + quote.length + 28),
@@ -322,14 +336,23 @@ export function Document({
     setThread("");
     setPanel(true);
   }
+  const [pendingQuote, reveal] = useState<Row>();
   function highlight(row: Row) {
+    if (compare) {
+      setCompare(false);
+      reveal(row);
+      return;
+    }
     selectThread(row.id);
     const el = ref.current;
     if (!el) return;
     const pos = locate(el.textContent || "", row.meta);
     if (pos < 0) {
       setCompare(false);
-      setVersion(row.revision);
+      if (current.version !== row.revision) {
+        reveal(row);
+        setVersion(row.revision);
+      }
       return;
     }
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
@@ -350,6 +373,12 @@ export function Document({
     window.getSelection()?.addRange(r);
     r.startContainer.parentElement?.scrollIntoView({ block: "center" });
   }
+  useEffect(() => {
+    if (pendingQuote && !compare && !edit) {
+      reveal(undefined);
+      highlight(pendingQuote);
+    }
+  }, [pendingQuote, compare, edit, current.version]);
   useEffect(() => {
     if (focus?.meta.quote) highlight(focus);
   }, [focus?.id]);
@@ -661,6 +690,7 @@ export function Document({
                     ))}
                   <button
                     onClick={() => {
+                      if (sending) return;
                       setThread(r.id);
                       setSelection({});
                     }}
@@ -696,7 +726,7 @@ export function Document({
               </p>
             )}
           </div>
-          <div className="compose">
+          <div className="compose" inert={sending}>
             {(thread || selection.quote) && (
               <button className="quote" onClick={clear}>
                 {thread || selection.quote} ×
@@ -705,17 +735,26 @@ export function Document({
             <textarea
               placeholder={t("添加评论…", "Add a comment…")}
               onFocus={() => position(undefined)}
+              disabled={sending}
               value={note}
               onChange={(e) => setNote(e.target.value)}
             />
             <button
-              disabled={!note.trim() || (!latest && !thread)}
-              onClick={() =>
-                (thread
-                  ? save("review reply", { arg: thread, body: note })
-                  : request("comment", note)
-                ).then(clear)
-              }
+              disabled={sending || !note.trim() || (!latest && !thread)}
+              onClick={async () => {
+                if (sending) return;
+                setSending(true);
+                try {
+                  if (thread)
+                    await save("review reply", { arg: thread, body: note });
+                  else await request("comment", note);
+                  clear();
+                } catch {
+                  // Keep the comment for retry.
+                } finally {
+                  setSending(false);
+                }
+              }}
             >
               <Send />
               {t("发送", "Send")}

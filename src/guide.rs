@@ -33,10 +33,26 @@ pub struct Step {
 pub fn required(s: &Store, d: &Row, w: &str) -> Vec<String> {
     steps(s, d, w).into_iter().map(|v| v.message).collect()
 }
+pub fn gated(s: &Store, d: &Row) -> bool {
+    let gates =
+        s.rows
+            .iter()
+            .find(|r| r.kind == "config")
+            .map_or("plan design build deploy", |r| {
+                r.meta
+                    .get("gates")
+                    .map_or("plan design build deploy", String::as_str)
+            });
+    gates.split_whitespace().any(|st| st == d.stage)
+        && (d.stage == "deploy" || !s.find(&d.delivery).is_ok_and(|r| r.get("mode") == "quick"))
+}
 pub fn steps(s: &Store, d: &Row, w: &str) -> Vec<Step> {
     let n = index(&d.stage).unwrap();
-    let mut tasks = vec![];
+    let mut tasks: Vec<Step> = vec![];
     let mut add = |kind: &str, target: &str, message: String| {
+        if kind == "review" && tasks.iter().any(|t| t.kind == kind && t.target == target) {
+            return;
+        }
         tasks.push(Step {
             kind: kind.into(),
             target: target.into(),
@@ -54,15 +70,6 @@ pub fn steps(s: &Store, d: &Row, w: &str) -> Vec<Step> {
         .iter()
         .find(|r| r.kind == "doc" && r.stream == w && r.title == DOCS[n]);
     let quick = s.find(&d.delivery).is_ok_and(|r| r.get("mode") == "quick");
-    let gates =
-        s.rows
-            .iter()
-            .find(|r| r.kind == "config")
-            .map_or("plan design build deploy", |r| {
-                r.meta
-                    .get("gates")
-                    .map_or("plan design build deploy", String::as_str)
-            });
     if d.status == "closed" {
         for r in &rows {
             if r.kind == "review" && r.status == "pending" {
@@ -84,8 +91,7 @@ pub fn steps(s: &Store, d: &Row, w: &str) -> Vec<Step> {
                 && r.parent == a.id
                 && r.revision == a.version
                 && r.status == "pending"
-        }) && gates.split_whitespace().any(|st| st == d.stage)
-            && (!quick || n == 4)
+        }) && gated(s, d)
             && !rows.iter().any(|r| {
                 r.kind == "review"
                     && r.parent == a.id
@@ -146,6 +152,20 @@ pub fn steps(s: &Store, d: &Row, w: &str) -> Vec<Step> {
                 "open" | "pending" | "changes" | "rejected"
             )
         {
+            if r.kind == "review"
+                && let Ok(a) = s.find(&r.parent)
+                && a.version != r.revision
+            {
+                add(
+                    "review",
+                    &a.id,
+                    format!(
+                        "Replace stale review {}: sdw review request {} --base {}",
+                        r.id, a.id, a.version
+                    ),
+                );
+                continue;
+            }
             if r.status == "pending" && s.find(&r.parent).is_ok_and(|a| a.version == r.revision) {
                 add(
                     "pending",

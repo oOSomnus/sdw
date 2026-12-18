@@ -233,7 +233,7 @@ async fn main() -> Result<()> {
         "restore" => return store::restore(&path),
         _ => (),
     }
-    let mut s = Store::open()?;
+    let mut upload = None;
     if let Some(f) = a.remove("file") {
         let data = if f == "-" {
             std::io::read_to_string(std::io::stdin())?.into_bytes()
@@ -241,7 +241,7 @@ async fn main() -> Result<()> {
             fs::read(&f)?
         };
         if cmd == "evidence add" {
-            a.insert("hash".into(), s.attach(&data)?);
+            upload = Some(data);
             a.insert(
                 "filename".into(),
                 Path::new(&f)
@@ -254,7 +254,8 @@ async fn main() -> Result<()> {
             a.insert("body".into(), String::from_utf8(data)?);
         }
     }
-    let value = match actions::run(&mut s, &a, false) {
+    let mut s = Store::open()?;
+    let value = match actions::run(&mut s, &a, false, upload.as_deref()) {
         Ok(value) => value,
         Err(err) if json => {
             eprintln!("{}", json!({"error":err.to_string(),"command":cmd}));

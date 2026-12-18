@@ -107,7 +107,9 @@ export function Toast({
   undo: () => void;
   t: T;
 }) {
-  const [paused, pause] = useState(false);
+  const [hovered, hover] = useState(false),
+    [focused, focus] = useState(false);
+  const paused = hovered || focused;
   const dismiss = useRef(close);
   dismiss.current = close;
   useEffect(() => {
@@ -119,10 +121,10 @@ export function Toast({
     <div
       className="toast"
       role="status"
-      onMouseEnter={() => pause(true)}
-      onMouseLeave={() => pause(false)}
-      onFocus={() => pause(true)}
-      onBlur={() => pause(false)}
+      onMouseEnter={() => hover(true)}
+      onMouseLeave={() => hover(false)}
+      onFocus={() => focus(true)}
+      onBlur={(e) => focus(e.currentTarget.contains(e.relatedTarget))}
     >
       {notice.text}
       {notice.row && (

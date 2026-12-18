@@ -15,8 +15,12 @@ impl Params for Args {
         Ok(v)
     }
 }
-pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
+pub fn run(s: &mut Store, a: &Args, human: bool, upload: Option<&[u8]>) -> Result<Value> {
     let cmd = a.need("cmd")?;
+    ensure!(
+        upload.is_none() || cmd == "evidence add",
+        "Unexpected upload"
+    );
     let (group, op) = cmd.split_once(' ').unwrap_or((cmd, ""));
     let kind = if group == "workstream" {
         "stream"
@@ -166,6 +170,7 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
         return Ok(json!(
             rows.iter()
                 .filter(|r| (d.is_empty() || d == r.delivery)
+                    && (w.is_empty() || w == r.stream || w == r.id)
                     && (g("since").is_empty() || r.time.as_str() >= g("since"))
                     && (g("until").is_empty() || r.time.as_str() <= g("until"))
                     && (g("project").is_empty() || r.project == g("project"))
@@ -261,6 +266,7 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
             "Reopen this delivery before changing its outcomes: sdw stage reopen maintain --reason TEXT"
         )
     }
+    let mut superseded = Vec::new();
     let mut event = cmd;
     match cmd {
         "start" | "capture convert" => {
@@ -388,6 +394,10 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
             } else {
                 ensure!(r.status != "closed", "Already closed");
                 if op == "skip" {
+                    ensure!(
+                        !guide::gated(s, &r),
+                        "Approval stages cannot be skipped. Complete the review and advance."
+                    );
                     a.need("reason")?;
                     ensure!(
                         !s.rows.iter().any(|v| v.delivery == d
@@ -487,7 +497,7 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
                         "Already pending"
                     );
                     old.status = "superseded".into();
-                    s.save(old, actor, "supersede")?;
+                    superseded.push(old);
                 }
                 r.status = "pending".into()
             }
@@ -606,6 +616,16 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
             r.status = "accepted".into()
         }
         "evidence add" => {
+            if let Some(bytes) = upload {
+                r.set("hash", store::hash(bytes));
+            } else if !r.get("hash").is_empty() {
+                let exists: bool = s.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blobs WHERE hash=?)",
+                    [r.get("hash")],
+                    |row| row.get(0),
+                )?;
+                ensure!(exists, "Unknown attachment");
+            }
             ensure!(
                 !r.body.trim().is_empty()
                     || !r.get("hash").is_empty()
@@ -628,7 +648,7 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
             | "stream bind"
             | "project bind"
     ) {
-        let path = g("path").trim();
+        let path = g("path");
         if op == "bind" && path.is_empty() {
             ensure!(
                 kind == "delivery" && a.contains_key("project"),
@@ -666,6 +686,6 @@ pub fn run(s: &mut Store, a: &Args, human: bool) -> Result<Value> {
     if cmd == "capture" {
         event = "capture add"
     }
-    let out = s.save(r, actor, event)?;
+    let out = s.save_batch(r, actor, event, superseded, upload)?;
     Ok(json!(out))
 }

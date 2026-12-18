@@ -7,9 +7,11 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .args(args)
         .output()
         .ok()?;
-    o.status
-        .success()
-        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    o.status.success().then(|| {
+        String::from_utf8_lossy(&o.stdout)
+            .trim_end_matches('\n')
+            .to_string()
+    })
 }
 pub fn repo(dir: &Path) -> (String, String, String) {
     let root = git(dir, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
